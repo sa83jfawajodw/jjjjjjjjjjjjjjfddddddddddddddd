@@ -360,11 +360,32 @@ do
         return detail
     end
 
+    local function hasWord(lower, word)
+        if type(lower) ~= "string" or type(word) ~= "string" or word == "" then
+            return false
+        end
+        local startAt = 1
+        while true do
+            local found = string.find(lower, word, startAt, true)
+            if not found then
+                return false
+            end
+            local beforeOk = found == 1 or string.match(string.sub(lower, found - 1, found - 1), "[%w]") == nil
+            local last = found + #word - 1
+            local afterOk = last == #lower or string.match(string.sub(lower, last + 1, last + 1), "[%w]") == nil
+            if beforeOk and afterOk then
+                return true
+            end
+            startAt = found + 1
+        end
+    end
+
     local function nameHit(lower)
         if dexExact[lower] then
             return "dex", dexExact[lower], lower
         end
-        if string.find(lower, string.lower(toolDex), 1, true) then
+        -- "index" and other words contain this token; only a real tool name should hit.
+        if hasWord(lower, string.lower(toolDex)) then
             return "dex", toolDex, lower
         end
         if string.find(lower, string.lower(toolDexPP), 1, true) or string.find(lower, string.lower(toolDarkDex), 1, true) or string.find(lower, string.lower(toolMoon), 1, true) then
@@ -448,6 +469,12 @@ do
     }
 
     local function classifyGui(gui, deep)
+        local owned = ok(function()
+            return gui:GetAttribute("_ZS")
+        end)
+        if owned then
+            return nil
+        end
         local name = ok(function()
             return gui.Name
         end)
@@ -810,27 +837,12 @@ LRM_INIT_SCRIPT(function()
         lp.CharacterAdded:Wait()
     end
 
-    if not getgenv().rejoined_and_farming then
-        local pg = lp:FindFirstChild("PlayerGui") or lp:WaitForChild("PlayerGui", 30)
-        if pg then
-            local t0 = tick()
-            while pg:FindFirstChild("IntroUI") and tick() - t0 < 90 do
-                task.wait(0.1)
-            end
+    local pg = lp:FindFirstChild("PlayerGui") or lp:WaitForChild("PlayerGui", 30)
+    if pg then
+        local t0 = tick()
+        while pg:FindFirstChild("IntroUI") and tick() - t0 < 90 do
+            task.wait(0.1)
         end
-    else
-        task.wait(60)
-        pcall(function()
-            getconnections(lp.PlayerGui.IntroUI.SurfaceGui.Frame.Play.MouseButton1Click)[1]:Fire()
-        end)
-        local timeout = tick() + 15
-        while lp.PlayerGui:FindFirstChild("IntroUI") and tick() < timeout do
-            pcall(function()
-                getconnections(lp.PlayerGui.IntroUI.SurfaceGui.Frame.Play.MouseButton1Click)[1]:Fire()
-            end)
-            task.wait(0.25)
-        end
-        task.wait(10)
     end
 
     if game.PlaceId ~= 15124180230 then
@@ -892,8 +904,6 @@ do
         genv.HyphonReady = true
         shared.Emulation_Loaded = true
     elseif not (genv.HyphonReady or shared.Emulation_Loaded) then
-        local UserInputService = game:GetService("UserInputService")
-        local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
         local ExecutorName = "Unknown"
         pcall(function()
             local Identify = identifyexecutor or getexecutorname
@@ -905,7 +915,7 @@ do
         local IsDelta = ExecutorName == "delta"
         print("ZS | Emulating...")
         local Emulate_Start = tick()
-        if isMobile or IsDelta then
+        if IsDelta then
             local loaderDone = false
             local loaderOk, loaderErr
             task.spawn(function()
@@ -13889,7 +13899,10 @@ end
         Params.FilterType = IncludeFilter
         Params.FilterDescendantsInstances = {TargetCharacter}
         Params.IgnoreWater = true
-        local Hit = Workspace:Raycast(Origin, Direction, Params)
+        local Hit = nil
+        pcall(function()
+            Hit = Workspace:Raycast(Origin, Direction, Params)
+        end)
         if Hit and Hit.Instance then
             return Hit
         end
@@ -13931,11 +13944,17 @@ end
             local Args = {...}
             if Config.Silent.Enabled and typeof(Args[1]) == "Vector3" then
                 local TargetPart = GetSilentTargetPart()
-                if TargetPart then
-                    Args[2] = TargetPart.Position - Args[1]
-                    if Config.Silent.WallBang and Target and Target.Character and CastWhitelist then
-                        Args[3] = { Target.Character }
-                        return CastWhitelist(unpack(Args))
+                if TargetPart and Target and Target.Character then
+                    Args[2] = (TargetPart.Position - Args[1]).Unit * 1000
+                    if Config.Silent.WallBang then
+                        if CastWhitelist then
+                            Args[3] = { Target.Character }
+                            local hit, pos, norm, mat = CastWhitelist(unpack(Args))
+                            if hit then
+                                return hit, pos, norm, mat
+                            end
+                        end
+                        return TargetPart, TargetPart.Position, Vector3.zero, Enum.Material.SmoothPlastic
                     end
                     return OldCastBlacklist(unpack(Args))
                 end
@@ -13966,17 +13985,37 @@ end
         game_metatable.__namecall = LPH_NO_VIRTUALIZE(function(Self, ...)
             local Args = {...}
             local Method = getnamecallmethod()
-            if Method == "Raycast" and Config.Silent.Enabled and Config.Silent.WallBang then
+            if (Method == "Raycast" or Method:find("FindPartOnRay")) and Config.Silent.Enabled then
                 if not (checkcaller and checkcaller()) then
                     local Traceback = debug.traceback()
-                    if not (Traceback:find("Move") or Traceback:find("MouseHover") or Traceback:find("isWallInFront")) then
-                        local Origin = Args[1]
-                        if typeof(Origin) == "Vector3" and Target and Target.Character then
-                            local Parts = Config.Silent.HitParts
-                            local Wanted = (Parts and #Parts > 0) and Parts[math.random(1, #Parts)] or "Head"
-                            local TargetPart = FindFirstChild(Target.Character, Wanted) or FindFirstChild(Target.Character, "Head")
-                            if TargetPart then
-                                return FakeHit(TargetPart, Origin)
+                    if not (Traceback:find("Move") or Traceback:find("MouseHover") or Traceback:find("isWallInFront") or Traceback:find("CameraModule")) then
+                        local TargetPart = GetSilentTargetPart()
+                        if TargetPart and Target and Target.Character then
+                            if Method == "Raycast" then
+                                local Origin = Args[1]
+                                if typeof(Origin) == "Vector3" then
+                                    local Direction = (TargetPart.Position - Origin).Unit * 1000
+                                    Args[2] = Direction
+
+                                    if Config.Silent.WallBang then
+                                        return WallbangCast(Origin, Direction, TargetPart, Target.Character)
+                                    end
+
+                                    return __namecall_hook(Self, unpack(Args))
+                                end
+                            elseif Method:find("FindPartOnRay") then
+                                local RayObj = Args[1]
+                                if typeof(RayObj) == "Ray" then
+                                    local Origin = RayObj.Origin
+                                    local Direction = (TargetPart.Position - Origin).Unit * 1000
+                                    Args[1] = Ray.new(Origin, Direction)
+
+                                    if Config.Silent.WallBang then
+                                        return TargetPart, TargetPart.Position, Vector3.zero, Enum.Material.SmoothPlastic
+                                    end
+
+                                    return __namecall_hook(Self, unpack(Args))
+                                end
                             end
                         end
                     end
@@ -13991,19 +14030,24 @@ end
     -- Hooks: Get3DPosition (screen-space aim redirect) + OnRayHit_Sub2 (tracers/hitsound)
     -- ---------------------------------------------------------------------
     local Get3DPosition, OnRayHit_Sub2
-    for _, Value in next, Garbage do
-        if typeof(Value) == 'function' and not iscclosure(Value) then
-            local Info = debug.getinfo(Value)
-            if Info.source and tostring(Info.source):find("GunController") and Info.name == "Get3DPosition" then
-                Get3DPosition = Value
-            end
-            if Info.source and tostring(Info.source):find("BulletVisualizerClient") and Info.name == "OnRayHit_Sub2" and Info.nups == 3 then
-                OnRayHit_Sub2 = Value
+    local function ScanGunFunctions()
+        local Pool = (getgc and getgc()) or Garbage
+        for _, Value in next, Pool do
+            if typeof(Value) == 'function' and not iscclosure(Value) then
+                local Info = debug.getinfo(Value)
+                if not Get3DPosition and Info.name == "Get3DPosition" and Info.source and (tostring(Info.source):find("GunController") or tostring(Info.source):find("GunScript_Local") or tostring(Info.source):find("Gun")) then
+                    Get3DPosition = Value
+                end
+                if not OnRayHit_Sub2 and Info.source and tostring(Info.source):find("BulletVisualizerClient") and Info.name == "OnRayHit_Sub2" and Info.nups == 3 then
+                    OnRayHit_Sub2 = Value
+                end
             end
         end
     end
+    pcall(ScanGunFunctions)
 
-    if Get3DPosition then
+    local function HookGet3DPosition()
+        if not Get3DPosition then return false end
         LPH_JIT_MAX(function()
             local Old; Old = hookfunction(Get3DPosition, newcclosure(function(...)
                 local Arguments = {...}
@@ -14015,9 +14059,8 @@ end
                     end
                     return Old(table.unpack(Arguments))
                 elseif Config.Silent.Enabled and Config.TargetSelector.Targetting and Target and Target.Character then
-                    -- aim at the configured hit part, not always the root part
                     local Parts = Config.Silent.HitParts
-                    local Wanted = (Parts and #Parts > 0) and Parts[1] or "Head"
+                    local Wanted = (Parts and #Parts > 0) and Parts[math.random(1, #Parts)] or "Head"
                     local AimPart = FindFirstChild(Target.Character, Wanted)
                         or FindFirstChild(Target.Character, "Head")
                         or FindFirstChild(Target.Character, "HumanoidRootPart")
@@ -14031,6 +14074,17 @@ end
                 return Old(table.unpack(Arguments))
             end))
         end)()
+        return true
+    end
+
+    if not HookGet3DPosition() then
+        task.spawn(LPH_NO_VIRTUALIZE(function()
+            for _ = 1, 20 do
+                task.wait(3)
+                pcall(ScanGunFunctions)
+                if HookGet3DPosition() then break end
+            end
+        end))
     end
 
     if OnRayHit_Sub2 then
